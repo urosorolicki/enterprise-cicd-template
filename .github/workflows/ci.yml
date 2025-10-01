@@ -1,0 +1,424 @@
+name: 🔄 Continuous Integration
+
+on:
+  push:
+    branches: [ main, develop, feature/* ]
+  pull_request:
+    branches: [ main, develop ]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy to'
+        required: true
+        default: 'development'
+        type: choice
+        options:
+          - development
+          - staging
+          - production
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+  SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+  SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+
+jobs:
+  # Stage 1: Code Quality & Static Analysis
+  code-quality:
+    name: 🔍 Code Quality & Static Analysis
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      sha: ${{ steps.version.outputs.sha }}
+    
+    steps:
+      - name: 📥 Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # Shallow clones should be disabled for better analysis
+
+      - name: 🏷️ Generate Version
+        id: version
+        run: |
+          if [[ "${{ github.ref }}" == "refs/heads/main" ]]; then
+            VERSION="v$(date +%Y.%m.%d)-${GITHUB_SHA::8}"
+          else
+            VERSION="dev-${GITHUB_SHA::8}"
+          fi
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "sha=${GITHUB_SHA::8}" >> $GITHUB_OUTPUT
+          echo "Generated version: $VERSION"
+
+      - name: 🏗️ Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+
+      - name: 🏗️ Setup Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: 🏗️ Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+          cache: 'maven'
+
+      - name: 📋 Install Dependencies
+        run: |
+          # Install global tools for code quality
+          npm install -g eslint prettier @typescript-eslint/parser
+          pip install bandit safety black flake8 mypy
+          
+          # Install project dependencies based on detected files
+          if [ -f "package.json" ]; then
+            npm ci
+          fi
+          
+          if [ -f "requirements.txt" ]; then
+            pip install -r requirements.txt
+          fi
+          
+          if [ -f "pom.xml" ]; then
+            mvn dependency:resolve
+          fi
+
+      - name: 🎨 Code Formatting Check
+        run: |
+          echo "🎨 Checking code formatting..."
+          
+          # JavaScript/TypeScript formatting
+          if [ -f "package.json" ]; then
+            npx prettier --check . || echo "::warning::JavaScript/TypeScript files need formatting"
+            npx eslint . --ext .js,.ts,.jsx,.tsx || echo "::warning::ESLint issues found"
+          fi
+          
+          # Python formatting
+          if [ -f "requirements.txt" ] || find . -name "*.py" -type f | head -1; then
+            black --check . || echo "::warning::Python files need formatting"
+            flake8 . || echo "::warning::Flake8 issues found"
+          fi
+
+      - name: 🔍 Static Code Analysis - SonarCloud
+        if: env.SONAR_TOKEN != ''
+        uses: SonarSource/sonarcloud-github-action@master
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
+      - name: 🔍 Security Scan - Semgrep
+        uses: returntocorp/semgrep-action@v1
+        with:
+          publishToken: ${{ secrets.SEMGREP_TOKEN }}
+          config: >-
+            p/security-audit
+            p/secrets
+            p/owasp-top-ten
+            p/dockerfile
+
+      - name: 🔍 Dependency Vulnerability Scan
+        run: |
+          echo "🔍 Scanning dependencies for vulnerabilities..."
+          
+          # Node.js dependencies
+          if [ -f "package.json" ]; then
+            npm audit --audit-level=high || echo "::warning::npm audit found vulnerabilities"
+            
+            # Additional Snyk scan if token available
+            if [ ! -z "${{ secrets.SNYK_TOKEN }}" ]; then
+              npx snyk test || echo "::warning::Snyk found vulnerabilities"
+            fi
+          fi
+          
+          # Python dependencies
+          if [ -f "requirements.txt" ]; then
+            safety check || echo "::warning::Safety check found vulnerabilities"
+            bandit -r . -f json -o bandit-report.json || echo "::warning::Bandit found security issues"
+          fi
+          
+          # Java dependencies
+          if [ -f "pom.xml" ]; then
+            mvn org.owasp:dependency-check-maven:check || echo "::warning::OWASP dependency check found issues"
+          fi
+
+      - name: 📊 Upload Security Reports
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: security-reports-${{ steps.version.outputs.sha }}
+          path: |
+            bandit-report.json
+            target/dependency-check-report.html
+            .semgrep/
+          retention-days: 30
+
+  # Stage 2: Build & Test
+  build-and-test:
+    name: 🏗️ Build & Test
+    runs-on: ubuntu-latest
+    needs: code-quality
+    strategy:
+      matrix:
+        platform: [linux/amd64, linux/arm64]
+    
+    steps:
+      - name: 📥 Checkout Code
+        uses: actions/checkout@v4
+
+      - name: 🏗️ Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: 🔑 Log in to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 🏗️ Build Docker Image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./docker/Dockerfile.multi-stage
+          platforms: ${{ matrix.platform }}
+          push: false
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.code-quality.outputs.version }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          load: true
+
+      - name: 🧪 Run Unit Tests
+        run: |
+          echo "🧪 Running unit tests..."
+          
+          # Run tests based on detected technology
+          if [ -f "package.json" ]; then
+            docker run --rm -v $(pwd):/app -w /app ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.code-quality.outputs.version }} npm test
+          elif [ -f "requirements.txt" ]; then
+            docker run --rm -v $(pwd):/app -w /app ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.code-quality.outputs.version }} python -m pytest
+          elif [ -f "pom.xml" ]; then
+            docker run --rm -v $(pwd):/app -w /app ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.code-quality.outputs.version }} mvn test
+          fi
+
+      - name: 🧪 Integration Tests
+        run: |
+          echo "🧪 Running integration tests..."
+          # Start services with docker-compose
+          docker-compose -f docker/docker-compose.yml up -d
+          
+          # Wait for services to be ready
+          sleep 30
+          
+          # Run integration tests
+          ./scripts/integration-tests.sh || echo "::warning::Integration tests failed"
+          
+          # Cleanup
+          docker-compose -f docker/docker-compose.yml down
+
+      - name: 📊 Test Coverage
+        run: |
+          echo "📊 Generating test coverage reports..."
+          if [ -f "package.json" ]; then
+            npm run coverage || echo "::warning::Coverage generation failed"
+          elif [ -f "requirements.txt" ]; then
+            docker run --rm -v $(pwd):/app -w /app ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.code-quality.outputs.version }} coverage run -m pytest
+            docker run --rm -v $(pwd):/app -w /app ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.code-quality.outputs.version }} coverage report
+          fi
+
+  # Stage 3: Security Scanning
+  security-scan:
+    name: 🔒 Container Security Scan
+    runs-on: ubuntu-latest
+    needs: [code-quality, build-and-test]
+    
+    steps:
+      - name: 📥 Checkout Code
+        uses: actions/checkout@v4
+
+      - name: 🔑 Log in to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 🔍 Container Image Scan - Trivy
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.code-quality.outputs.version }}
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+
+      - name: 📊 Upload Trivy Results
+        uses: github/codeql-action/upload-sarif@v2
+        if: always()
+        with:
+          sarif_file: 'trivy-results.sarif'
+
+      - name: 🔍 Container Image Scan - Snyk
+        if: env.SNYK_TOKEN != ''
+        uses: snyk/actions/docker@master
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        with:
+          image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.code-quality.outputs.version }}
+          args: --severity-threshold=high
+
+      - name: 🔍 Dockerfile Security Scan
+        run: |
+          # Scan Dockerfile with hadolint
+          docker run --rm -i hadolint/hadolint < docker/Dockerfile.multi-stage || echo "::warning::Hadolint found issues"
+          
+          # Additional security checks
+          ./docker/security-scan.sh
+
+      - name: 🔍 Runtime Security Analysis
+        run: |
+          echo "🔍 Running runtime security analysis..."
+          
+          # Start container in background
+          docker run -d --name security-test ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.code-quality.outputs.version }}
+          
+          # Run security tests
+          docker exec security-test sh -c "ps aux | grep -v grep | grep -v ps"
+          docker exec security-test sh -c "netstat -tulpn"
+          docker exec security-test sh -c "find / -perm -4000 2>/dev/null" || true
+          
+          # Cleanup
+          docker stop security-test
+          docker rm security-test
+
+  # Stage 4: Performance & Load Testing
+  performance-test:
+    name: ⚡ Performance & Load Testing
+    runs-on: ubuntu-latest
+    needs: [code-quality, build-and-test]
+    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+    
+    steps:
+      - name: 📥 Checkout Code
+        uses: actions/checkout@v4
+
+      - name: 🚀 Start Application
+        run: |
+          docker-compose -f docker/docker-compose.yml up -d
+          sleep 60  # Wait for application to start
+
+      - name: ⚡ Load Testing with K6
+        uses: grafana/k6-action@v0.3.1
+        with:
+          filename: tests/load-test.js
+        env:
+          K6_CLOUD_TOKEN: ${{ secrets.K6_CLOUD_TOKEN }}
+
+      - name: 📊 Performance Monitoring
+        run: |
+          # Collect performance metrics
+          docker stats --no-stream
+          
+          # Memory and CPU usage
+          docker exec $(docker-compose -f docker/docker-compose.yml ps -q app) top -bn1 | head -20
+
+      - name: 🧹 Cleanup
+        if: always()
+        run: docker-compose -f docker/docker-compose.yml down
+
+  # Stage 5: Build & Push Final Images
+  build-push:
+    name: 🚢 Build & Push Container Images
+    runs-on: ubuntu-latest
+    needs: [code-quality, build-and-test, security-scan]
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop'
+    
+    steps:
+      - name: 📥 Checkout Code
+        uses: actions/checkout@v4
+
+      - name: 🏗️ Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: 🔑 Log in to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 🏗️ Build and Push Multi-Platform Image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./docker/Dockerfile.multi-stage
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.code-quality.outputs.version }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: 📝 Generate Release Notes
+        if: github.ref == 'refs/heads/main'
+        run: |
+          echo "## Release ${{ needs.code-quality.outputs.version }}" > release-notes.md
+          echo "" >> release-notes.md
+          echo "### Changes" >> release-notes.md
+          git log --oneline --since="1 day ago" >> release-notes.md
+
+      - name: 📊 Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-artifacts-${{ needs.code-quality.outputs.sha }}
+          from: .
+          path: |
+            release-notes.md
+            Dockerfile
+            docker-compose.yml
+          retention-days: 90
+
+  # Stage 6: Notifications
+  notifications:
+    name: 📢 Notifications
+    runs-on: ubuntu-latest
+    needs: [code-quality, build-and-test, security-scan, build-push]
+    if: always()
+    
+    steps:
+      - name: 📢 Slack Notification
+        if: always()
+        uses: 8398a7/action-slack@v3
+        with:
+          status: ${{ job.status }}
+          channel: '#deployments'
+          text: |
+            CI Pipeline completed for ${{ github.repository }}
+            Version: ${{ needs.code-quality.outputs.version }}
+            Status: ${{ job.status }}
+            Branch: ${{ github.ref_name }}
+            Commit: ${{ github.sha }}
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+      - name: 📧 Email Notification
+        if: failure()
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: smtp.gmail.com
+          server_port: 587
+          username: ${{ secrets.EMAIL_USERNAME }}
+          password: ${{ secrets.EMAIL_PASSWORD }}
+          subject: "CI Pipeline Failed: ${{ github.repository }}"
+          body: |
+            CI Pipeline failed for repository: ${{ github.repository }}
+            Branch: ${{ github.ref_name }}
+            Commit: ${{ github.sha }}
+            
+            Please check the workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          to: ${{ secrets.NOTIFICATION_EMAIL }}

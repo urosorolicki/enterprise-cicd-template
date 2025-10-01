@@ -1,0 +1,815 @@
+name: 🌟 Deploy to Production
+
+on:
+  push:
+    branches: [ main ]
+  workflow_run:
+    workflows: ["🔄 Continuous Integration"]
+    types:
+      - completed
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to deploy (leave empty for latest)'
+        required: false
+        type: string
+      approval_override:
+        description: 'Override approval requirement (emergency only)'
+        required: false
+        default: false
+        type: boolean
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+  ENVIRONMENT: production
+  NAMESPACE: prod-${{ github.event.repository.name }}
+
+jobs:
+  # Pre-production Validation
+  pre-production-validation:
+    name: 🔍 Pre-production Validation
+    runs-on: ubuntu-latest
+    if: ${{ github.event.workflow_run.conclusion == 'success' || github.event_name == 'workflow_dispatch' }}
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      validation_passed: ${{ steps.validation.outputs.passed }}
+      change_risk: ${{ steps.risk.outputs.level }}
+    
+    steps:
+      - name: 📥 Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 🏷️ Determine Version
+        id: version
+        run: |
+          if [ -n "${{ github.event.inputs.version }}" ]; then
+            VERSION="${{ github.event.inputs.version }}"
+          else
+            VERSION="v$(date +%Y.%m.%d)-${GITHUB_SHA::8}"
+          fi
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "Deploying version: $VERSION"
+
+      - name: 🔍 Security Validation
+        run: |
+          echo "🔍 Running comprehensive security validation..."
+          
+          # Check for security vulnerabilities in the image
+          docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.version }}
+          
+          # Run Trivy scan with strict criteria
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy image --exit-code 1 --severity HIGH,CRITICAL \
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.version }}
+
+      - name: 📊 Risk Assessment
+        id: risk
+        run: |
+          echo "📊 Assessing deployment risk..."
+          
+          # Count commits since last production deployment
+          COMMITS_COUNT=$(git rev-list --count HEAD~10..HEAD 2>/dev/null || echo "0")
+          
+          # Check for breaking changes in commit messages
+          BREAKING_CHANGES=$(git log --oneline HEAD~10..HEAD | grep -i "BREAKING\|breaking" | wc -l)
+          
+          # Check file changes
+          CHANGED_FILES=$(git diff --name-only HEAD~5..HEAD | wc -l)
+          
+          # Calculate risk level
+          if [ "$BREAKING_CHANGES" -gt 0 ] || [ "$COMMITS_COUNT" -gt 20 ]; then
+            RISK_LEVEL="HIGH"
+          elif [ "$COMMITS_COUNT" -gt 10 ] || [ "$CHANGED_FILES" -gt 15 ]; then
+            RISK_LEVEL="MEDIUM"
+          else
+            RISK_LEVEL="LOW"
+          fi
+          
+          echo "level=$RISK_LEVEL" >> $GITHUB_OUTPUT
+          echo "Risk level: $RISK_LEVEL"
+          echo "Commits: $COMMITS_COUNT, Breaking changes: $BREAKING_CHANGES, Changed files: $CHANGED_FILES"
+
+      - name: 🔍 Infrastructure Validation
+        id: validation
+        run: |
+          echo "🔍 Validating production infrastructure..."
+          
+          # Check production cluster health
+          if kubectl cluster-info --context=prod-cluster &> /dev/null; then
+            echo "✅ Production cluster is accessible"
+            CLUSTER_HEALTHY=true
+          else
+            echo "❌ Production cluster is not accessible"
+            CLUSTER_HEALTHY=false
+          fi
+          
+          # Check critical services
+          CRITICAL_SERVICES="kube-system monitoring ingress-nginx"
+          ALL_SERVICES_HEALTHY=true
+          
+          for ns in $CRITICAL_SERVICES; do
+            if kubectl get pods -n $ns --context=prod-cluster | grep -q "0/"; then
+              echo "❌ Unhealthy pods found in namespace: $ns"
+              ALL_SERVICES_HEALTHY=false
+            else
+              echo "✅ All pods healthy in namespace: $ns"
+            fi
+          done
+          
+          # Check resource capacity
+          NODE_COUNT=$(kubectl get nodes --context=prod-cluster --field-selector=spec.unschedulable=false -o json | jq '.items | length')
+          echo "Available nodes: $NODE_COUNT"
+          
+          if [ "$CLUSTER_HEALTHY" = true ] && [ "$ALL_SERVICES_HEALTHY" = true ] && [ "$NODE_COUNT" -gt 2 ]; then
+            echo "passed=true" >> $GITHUB_OUTPUT
+            echo "✅ Infrastructure validation passed"
+          else
+            echo "passed=false" >> $GITHUB_OUTPUT
+            echo "❌ Infrastructure validation failed"
+          fi
+
+      - name: 📊 Performance Baseline
+        run: |
+          echo "📊 Capturing performance baseline..."
+          
+          # Get current resource usage
+          kubectl top nodes --context=prod-cluster || echo "Metrics not available"
+          kubectl top pods -n ${{ env.NAMESPACE }} --context=prod-cluster || echo "No existing deployment"
+          
+          # Check response times
+          if curl -s -w "%{time_total}" https://prod-${{ github.event.repository.name }}.example.com/health -o /dev/null; then
+            echo "Current production is responding"
+          else
+            echo "Warning: Current production not responding"
+          fi
+
+  # Approval Gate
+  approval-gate:
+    name: 🛡️ Production Approval
+    runs-on: ubuntu-latest
+    needs: pre-production-validation
+    if: ${{ needs.pre-production-validation.outputs.validation_passed == 'true' && github.event.inputs.approval_override != 'true' }}
+    environment: 
+      name: production-approval
+      url: https://prod-${{ github.event.repository.name }}.example.com
+    
+    steps:
+      - name: 🛡️ Awaiting Approval
+        run: |
+          echo "🛡️ Deployment requires approval for production environment"
+          echo "Version: ${{ needs.pre-production-validation.outputs.version }}"
+          echo "Risk Level: ${{ needs.pre-production-validation.outputs.change_risk }}"
+          echo "This step will wait for manual approval before proceeding"
+
+  # Blue-Green Deployment Strategy
+  blue-green-deployment:
+    name: 🔵🟢 Blue-Green Deployment
+    runs-on: ubuntu-latest
+    needs: [pre-production-validation, approval-gate]
+    if: always() && (needs.approval-gate.result == 'success' || needs.pre-production-validation.outputs.validation_passed == 'true')
+    
+    steps:
+      - name: 📥 Checkout Code
+        uses: actions/checkout@v4
+
+      - name: 🔧 Setup Kubectl
+        uses: azure/setup-kubectl@v3
+        with:
+          version: 'v1.28.0'
+
+      - name: 🔑 Configure Kubernetes Access
+        run: |
+          echo "${{ secrets.KUBE_CONFIG_PROD }}" | base64 -d > kubeconfig
+          export KUBECONFIG=kubeconfig
+
+      - name: 🔍 Identify Current Environment
+        id: current
+        run: |
+          # Check which environment is currently active
+          CURRENT_ENV=$(kubectl get service app-service -n ${{ env.NAMESPACE }} \
+            -o jsonpath='{.spec.selector.environment}' 2>/dev/null || echo "none")
+          
+          if [ "$CURRENT_ENV" = "blue" ]; then
+            NEW_ENV="green"
+            OLD_ENV="blue"
+          else
+            NEW_ENV="blue"
+            OLD_ENV="green"
+          fi
+          
+          echo "current=$CURRENT_ENV" >> $GITHUB_OUTPUT
+          echo "new=$NEW_ENV" >> $GITHUB_OUTPUT
+          echo "old=$OLD_ENV" >> $GITHUB_OUTPUT
+          
+          echo "Current environment: $CURRENT_ENV"
+          echo "Deploying to: $NEW_ENV"
+
+      - name: 🟢 Deploy Green Environment
+        if: steps.current.outputs.new == 'green'
+        run: |
+          echo "🟢 Deploying to Green environment..."
+          
+          cat <<EOF | kubectl apply -f -
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: app-green
+            namespace: ${{ env.NAMESPACE }}
+            labels:
+              app: app
+              environment: green
+              version: ${{ needs.pre-production-validation.outputs.version }}
+          spec:
+            replicas: 3
+            strategy:
+              type: RollingUpdate
+              rollingUpdate:
+                maxSurge: 1
+                maxUnavailable: 0
+            selector:
+              matchLabels:
+                app: app
+                environment: green
+            template:
+              metadata:
+                labels:
+                  app: app
+                  environment: green
+                annotations:
+                  prometheus.io/scrape: "true"
+                  prometheus.io/port: "3000"
+                  deployment.version: "${{ needs.pre-production-validation.outputs.version }}"
+              spec:
+                containers:
+                - name: app
+                  image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.pre-production-validation.outputs.version }}
+                  ports:
+                  - containerPort: 3000
+                    name: http
+                  - containerPort: 9090
+                    name: metrics
+                  env:
+                  - name: VERSION
+                    value: "${{ needs.pre-production-validation.outputs.version }}"
+                  - name: ENVIRONMENT
+                    value: "production"
+                  - name: COLOR
+                    value: "green"
+                  - name: LOG_LEVEL
+                    value: "info"
+                  resources:
+                    requests:
+                      memory: "512Mi"
+                      cpu: "500m"
+                    limits:
+                      memory: "1Gi"
+                      cpu: "1000m"
+                  livenessProbe:
+                    httpGet:
+                      path: /health
+                      port: 3000
+                    initialDelaySeconds: 60
+                    periodSeconds: 30
+                    timeoutSeconds: 10
+                    failureThreshold: 3
+                  readinessProbe:
+                    httpGet:
+                      path: /ready
+                      port: 3000
+                    initialDelaySeconds: 30
+                    periodSeconds: 10
+                    timeoutSeconds: 5
+                    successThreshold: 2
+                    failureThreshold: 3
+                  startupProbe:
+                    httpGet:
+                      path: /health
+                      port: 3000
+                    initialDelaySeconds: 30
+                    periodSeconds: 10
+                    failureThreshold: 30
+                securityContext:
+                  runAsNonRoot: true
+                  runAsUser: 1001
+                  allowPrivilegeEscalation: false
+                  readOnlyRootFilesystem: true
+                affinity:
+                  podAntiAffinity:
+                    preferredDuringSchedulingIgnoredDuringExecution:
+                    - weight: 100
+                      podAffinityTerm:
+                        labelSelector:
+                          matchExpressions:
+                          - key: app
+                            operator: In
+                            values:
+                            - app
+                        topologyKey: kubernetes.io/hostname
+          ---
+          apiVersion: v1
+          kind: Service
+          metadata:
+            name: app-green-service
+            namespace: ${{ env.NAMESPACE }}
+            labels:
+              app: app
+              environment: green
+          spec:
+            selector:
+              app: app
+              environment: green
+            ports:
+            - name: http
+              port: 80
+              targetPort: 3000
+            - name: metrics
+              port: 9090
+              targetPort: 9090
+            type: ClusterIP
+          EOF
+
+      - name: 🔵 Deploy Blue Environment
+        if: steps.current.outputs.new == 'blue'
+        run: |
+          echo "🔵 Deploying to Blue environment..."
+          
+          # Similar deployment but with blue labels
+          cat <<EOF | kubectl apply -f -
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: app-blue
+            namespace: ${{ env.NAMESPACE }}
+            labels:
+              app: app
+              environment: blue
+              version: ${{ needs.pre-production-validation.outputs.version }}
+          spec:
+            replicas: 3
+            strategy:
+              type: RollingUpdate
+              rollingUpdate:
+                maxSurge: 1
+                maxUnavailable: 0
+            selector:
+              matchLabels:
+                app: app
+                environment: blue
+            template:
+              metadata:
+                labels:
+                  app: app
+                  environment: blue
+                annotations:
+                  prometheus.io/scrape: "true"
+                  prometheus.io/port: "3000"
+                  deployment.version: "${{ needs.pre-production-validation.outputs.version }}"
+              spec:
+                containers:
+                - name: app
+                  image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.pre-production-validation.outputs.version }}
+                  ports:
+                  - containerPort: 3000
+                    name: http
+                  - containerPort: 9090
+                    name: metrics
+                  env:
+                  - name: VERSION
+                    value: "${{ needs.pre-production-validation.outputs.version }}"
+                  - name: ENVIRONMENT
+                    value: "production"
+                  - name: COLOR
+                    value: "blue"
+                  - name: LOG_LEVEL
+                    value: "info"
+                  resources:
+                    requests:
+                      memory: "512Mi"
+                      cpu: "500m"
+                    limits:
+                      memory: "1Gi"
+                      cpu: "1000m"
+                  livenessProbe:
+                    httpGet:
+                      path: /health
+                      port: 3000
+                    initialDelaySeconds: 60
+                    periodSeconds: 30
+                    timeoutSeconds: 10
+                    failureThreshold: 3
+                  readinessProbe:
+                    httpGet:
+                      path: /ready
+                      port: 3000
+                    initialDelaySeconds: 30
+                    periodSeconds: 10
+                    timeoutSeconds: 5
+                    successThreshold: 2
+                    failureThreshold: 3
+                  startupProbe:
+                    httpGet:
+                      path: /health
+                      port: 3000
+                    initialDelaySeconds: 30
+                    periodSeconds: 10
+                    failureThreshold: 30
+                securityContext:
+                  runAsNonRoot: true
+                  runAsUser: 1001
+                  allowPrivilegeEscalation: false
+                  readOnlyRootFilesystem: true
+                affinity:
+                  podAntiAffinity:
+                    preferredDuringSchedulingIgnoredDuringExecution:
+                    - weight: 100
+                      podAffinityTerm:
+                        labelSelector:
+                          matchExpressions:
+                          - key: app
+                            operator: In
+                            values:
+                            - app
+                        topologyKey: kubernetes.io/hostname
+          ---
+          apiVersion: v1
+          kind: Service
+          metadata:
+            name: app-blue-service
+            namespace: ${{ env.NAMESPACE }}
+            labels:
+              app: app
+              environment: blue
+          spec:
+            selector:
+              app: app
+              environment: blue
+            ports:
+            - name: http
+              port: 80
+              targetPort: 3000
+            - name: metrics
+              port: 9090
+              targetPort: 9090
+            type: ClusterIP
+          EOF
+
+      - name: ⏰ Wait for New Environment
+        run: |
+          echo "⏰ Waiting for new environment to be ready..."
+          kubectl wait --for=condition=available deployment/app-${{ steps.current.outputs.new }} \
+            -n ${{ env.NAMESPACE }} --timeout=600s
+
+  # Health Checks & Validation
+  health-validation:
+    name: 🏥 Health Validation
+    runs-on: ubuntu-latest
+    needs: [pre-production-validation, blue-green-deployment]
+    
+    steps:
+      - name: 📥 Checkout Code
+        uses: actions/checkout@v4
+
+      - name: 🔍 Get Current Environment
+        id: env
+        run: |
+          CURRENT_ENV=$(kubectl get service app-service -n ${{ env.NAMESPACE }} \
+            -o jsonpath='{.spec.selector.environment}' 2>/dev/null || echo "blue")
+          
+          if [ "$CURRENT_ENV" = "blue" ]; then
+            NEW_ENV="green"
+          else
+            NEW_ENV="blue"
+          fi
+          
+          echo "new=$NEW_ENV" >> $GITHUB_OUTPUT
+
+      - name: 🏥 Comprehensive Health Checks
+        run: |
+          echo "🏥 Running comprehensive health checks..."
+          
+          # Health check via service
+          kubectl port-forward -n ${{ env.NAMESPACE }} svc/app-${{ steps.env.outputs.new }}-service 8080:80 &
+          PORT_FORWARD_PID=$!
+          
+          sleep 20
+          
+          # Basic health check
+          if curl -f http://localhost:8080/health; then
+            echo "✅ Basic health check passed"
+          else
+            echo "❌ Basic health check failed"
+            kill $PORT_FORWARD_PID
+            exit 1
+          fi
+          
+          # Readiness check
+          if curl -f http://localhost:8080/ready; then
+            echo "✅ Readiness check passed"
+          else
+            echo "❌ Readiness check failed"
+            kill $PORT_FORWARD_PID
+            exit 1
+          fi
+          
+          # Version verification
+          VERSION_RESPONSE=$(curl -s http://localhost:8080/version)
+          if echo "$VERSION_RESPONSE" | grep -q "${{ needs.pre-production-validation.outputs.version }}"; then
+            echo "✅ Version verification passed"
+          else
+            echo "❌ Version verification failed"
+            kill $PORT_FORWARD_PID
+            exit 1
+          fi
+          
+          kill $PORT_FORWARD_PID
+
+      - name: 🧪 Smoke Tests Production
+        run: |
+          echo "🧪 Running production smoke tests..."
+          
+          # Run production smoke tests
+          npm install -g newman
+          newman run tests/smoke-tests-production.postman_collection.json \
+            --env-var "base_url=http://localhost:8080" \
+            --reporters cli,json \
+            --reporter-json-export prod-smoke-test-results.json
+
+      - name: 📊 Performance Validation
+        run: |
+          echo "📊 Running performance validation..."
+          
+          # Quick performance test
+          docker run --rm -v $(pwd):/workspace grafana/k6 run \
+            -e BASE_URL=http://localhost:8080 \
+            -e DURATION=2m \
+            -e VUS=10 \
+            /workspace/tests/performance-validation.js
+
+  # Traffic Switching
+  traffic-switch:
+    name: 🔄 Traffic Switch
+    runs-on: ubuntu-latest
+    needs: [pre-production-validation, blue-green-deployment, health-validation]
+    
+    steps:
+      - name: 📥 Checkout Code
+        uses: actions/checkout@v4
+
+      - name: 🔍 Determine Environments
+        id: env
+        run: |
+          CURRENT_ENV=$(kubectl get service app-service -n ${{ env.NAMESPACE }} \
+            -o jsonpath='{.spec.selector.environment}' 2>/dev/null || echo "blue")
+          
+          if [ "$CURRENT_ENV" = "blue" ]; then
+            NEW_ENV="green"
+            OLD_ENV="blue"
+          else
+            NEW_ENV="blue"
+            OLD_ENV="green"
+          fi
+          
+          echo "current=$CURRENT_ENV" >> $GITHUB_OUTPUT
+          echo "new=$NEW_ENV" >> $GITHUB_OUTPUT
+          echo "old=$OLD_ENV" >> $GITHUB_OUTPUT
+
+      - name: 🔄 Switch Traffic to New Environment
+        run: |
+          echo "🔄 Switching traffic from ${{ steps.env.outputs.current }} to ${{ steps.env.outputs.new }}..."
+          
+          # Update main service to point to new environment
+          kubectl patch service app-service -n ${{ env.NAMESPACE }} \
+            -p '{"spec":{"selector":{"environment":"${{ steps.env.outputs.new }}"}}}'
+          
+          echo "✅ Traffic switched to ${{ steps.env.outputs.new }} environment"
+
+      - name: ⏰ Traffic Validation Period
+        run: |
+          echo "⏰ Monitoring traffic for 5 minutes..."
+          
+          for i in {1..10}; do
+            echo "Check $i/10: Testing production endpoint..."
+            
+            if curl -f https://prod-${{ github.event.repository.name }}.example.com/health; then
+              echo "✅ Production endpoint responding correctly"
+            else
+              echo "❌ Production endpoint check failed"
+              echo "Rolling back traffic switch..."
+              kubectl patch service app-service -n ${{ env.NAMESPACE }} \
+                -p '{"spec":{"selector":{"environment":"${{ steps.env.outputs.old }}"}}}'
+              exit 1
+            fi
+            
+            sleep 30
+          done
+          
+          echo "✅ Traffic validation completed successfully"
+
+  # Cleanup Old Environment
+  cleanup:
+    name: 🧹 Cleanup Old Environment
+    runs-on: ubuntu-latest
+    needs: [pre-production-validation, traffic-switch]
+    
+    steps:
+      - name: 🔍 Determine Old Environment
+        id: env
+        run: |
+          CURRENT_ENV=$(kubectl get service app-service -n ${{ env.NAMESPACE }} \
+            -o jsonpath='{.spec.selector.environment}')
+          
+          if [ "$CURRENT_ENV" = "blue" ]; then
+            OLD_ENV="green"
+          else
+            OLD_ENV="blue"
+          fi
+          
+          echo "old=$OLD_ENV" >> $GITHUB_OUTPUT
+
+      - name: ⏰ Wait Before Cleanup
+        run: |
+          echo "⏰ Waiting 10 minutes before cleanup to ensure stability..."
+          sleep 600
+
+      - name: 🧹 Scale Down Old Environment
+        run: |
+          echo "🧹 Scaling down old environment: ${{ steps.env.outputs.old }}"
+          
+          # Scale down old deployment instead of deleting immediately
+          kubectl scale deployment app-${{ steps.env.outputs.old }} \
+            --replicas=0 -n ${{ env.NAMESPACE }}
+          
+          echo "✅ Old environment scaled down (kept for quick rollback)"
+
+      - name: 📋 Deployment Summary
+        run: |
+          echo "📋 Deployment Summary:"
+          echo "Version: ${{ needs.pre-production-validation.outputs.version }}"
+          echo "Active Environment: $(kubectl get service app-service -n ${{ env.NAMESPACE }} -o jsonpath='{.spec.selector.environment}')"
+          echo "Deployment Time: $(date)"
+          echo "Production URL: https://prod-${{ github.event.repository.name }}.example.com"
+
+  # Post-deployment Monitoring
+  monitoring:
+    name: 📊 Post-deployment Monitoring
+    runs-on: ubuntu-latest
+    needs: [pre-production-validation, traffic-switch]
+    
+    steps:
+      - name: 📊 Setup Enhanced Monitoring
+        run: |
+          echo "📊 Setting up enhanced monitoring for production..."
+          
+          # Create alert rules for the new deployment
+          cat <<EOF | kubectl apply -f -
+          apiVersion: monitoring.coreos.com/v1
+          kind: PrometheusRule
+          metadata:
+            name: app-production-alerts
+            namespace: ${{ env.NAMESPACE }}
+          spec:
+            groups:
+            - name: app.production
+              rules:
+              - alert: HighErrorRate
+                expr: rate(http_requests_total{status=~"5.."}[5m]) > 0.1
+                for: 5m
+                labels:
+                  severity: critical
+                  environment: production
+                annotations:
+                  summary: "High error rate detected in production"
+                  description: "Error rate is {{ \$value }} requests per second"
+              
+              - alert: HighResponseTime
+                expr: histogram_quantile(0.95, rate(http_request_duration_seconds_bucket[5m])) > 1
+                for: 5m
+                labels:
+                  severity: warning
+                  environment: production
+                annotations:
+                  summary: "High response time in production"
+                  description: "95th percentile response time is {{ \$value }} seconds"
+          EOF
+
+      - name: 📊 Create Deployment Dashboard
+        run: |
+          echo "📊 Creating deployment-specific dashboard..."
+          
+          # Create Grafana dashboard for this deployment
+          cat <<EOF | kubectl apply -f -
+          apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: production-deployment-dashboard
+            namespace: monitoring
+            labels:
+              grafana_dashboard: "1"
+          data:
+            dashboard.json: |
+              {
+                "dashboard": {
+                  "title": "Production Deployment - ${{ needs.pre-production-validation.outputs.version }}",
+                  "tags": ["production", "deployment"],
+                  "panels": [
+                    {
+                      "title": "Request Rate",
+                      "type": "graph",
+                      "targets": [
+                        {
+                          "expr": "rate(http_requests_total{namespace=\"${{ env.NAMESPACE }}\"}[5m])",
+                          "legendFormat": "Requests/sec"
+                        }
+                      ]
+                    },
+                    {
+                      "title": "Error Rate",
+                      "type": "graph",
+                      "targets": [
+                        {
+                          "expr": "rate(http_requests_total{namespace=\"${{ env.NAMESPACE }}\",status=~\"5..\"}[5m])",
+                          "legendFormat": "Errors/sec"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+          EOF
+
+  # Notifications
+  notifications:
+    name: 📢 Production Deployment Notifications
+    runs-on: ubuntu-latest
+    needs: [pre-production-validation, traffic-switch, cleanup]
+    if: always()
+    
+    steps:
+      - name: 📢 Success Notification
+        if: needs.traffic-switch.result == 'success'
+        uses: 8398a7/action-slack@v3
+        with:
+          status: success
+          channel: '#production-deployments'
+          text: |
+            🌟 PRODUCTION DEPLOYMENT SUCCESSFUL! 🌟
+            
+            Repository: ${{ github.repository }}
+            Version: ${{ needs.pre-production-validation.outputs.version }}
+            Risk Level: ${{ needs.pre-production-validation.outputs.change_risk }}
+            Deployment Strategy: Blue-Green
+            
+            🔗 Production URL: https://prod-${{ github.event.repository.name }}.example.com
+            📊 Monitoring: https://grafana.example.com/d/production-${{ github.event.repository.name }}
+            
+            Deployment completed at: $(date)
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+      - name: 📢 Failure Notification
+        if: failure()
+        uses: 8398a7/action-slack@v3
+        with:
+          status: failure
+          channel: '#production-deployments'
+          text: |
+            🚨 PRODUCTION DEPLOYMENT FAILED! 🚨
+            
+            Repository: ${{ github.repository }}
+            Version: ${{ needs.pre-production-validation.outputs.version }}
+            Risk Level: ${{ needs.pre-production-validation.outputs.change_risk }}
+            
+            ⚠️ Please investigate immediately!
+            🔗 Workflow: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+            
+            Current production should still be stable.
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+      - name: 📧 Executive Summary Email
+        if: needs.traffic-switch.result == 'success'
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: smtp.gmail.com
+          server_port: 587
+          username: ${{ secrets.EMAIL_USERNAME }}
+          password: ${{ secrets.EMAIL_PASSWORD }}
+          subject: "✅ Production Deployment Complete - ${{ github.repository }}"
+          body: |
+            Production deployment has been completed successfully.
+            
+            Details:
+            - Repository: ${{ github.repository }}
+            - Version: ${{ needs.pre-production-validation.outputs.version }}
+            - Risk Assessment: ${{ needs.pre-production-validation.outputs.change_risk }}
+            - Deployment Strategy: Blue-Green
+            - Completion Time: $(date)
+            
+            The application is now live at: https://prod-${{ github.event.repository.name }}.example.com
+            
+            Monitoring dashboards are available at: https://grafana.example.com
+          to: ${{ secrets.EXECUTIVE_EMAIL }}
